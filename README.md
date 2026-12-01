@@ -20,7 +20,7 @@ An [Obsidian](https://obsidian.md) plugin that syncs your vault with a **Synolog
 ### Via BRAT (recommended)
 
 1. Install the [BRAT](https://github.com/TfTHacker/obsidian42-brat) plugin.
-2. In BRAT, choose **Add Beta plugin** and enter this repository's URL (`https://github.com/<your-account>/<repo>`).
+2. In BRAT, choose **Add Beta plugin** and enter this repository's URL (`https://github.com/nidoto/obsidian-synology-sync`).
 3. BRAT installs the latest **Release** of this repo.
 
 ### Manual
