@@ -54,3 +54,17 @@ export function computeSimpleDiff(
 
   return { localOnly, remoteOnly, different };
 }
+
+/** Order-independent signature of a simple diff, used to compare fast vs full scans. */
+export function simpleDiffSignature(result: SimpleDiffResult): string {
+  const parts = [
+    ...result.localOnly.map((entry) => `local:${entry.path}`),
+    ...result.remoteOnly.map((entry) => `remote:${entry.path}`),
+    ...result.different.map((entry) => `different:${entry.path}`),
+  ];
+  return parts.sort().join('\n');
+}
+
+export function simpleDiffsEqual(a: SimpleDiffResult, b: SimpleDiffResult): boolean {
+  return simpleDiffSignature(a) === simpleDiffSignature(b);
+}

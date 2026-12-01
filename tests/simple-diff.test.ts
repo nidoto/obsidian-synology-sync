@@ -1,5 +1,9 @@
 import { describe, it, expect } from 'vitest';
-import { computeSimpleDiff } from '../src/sync/simple-diff';
+import {
+  computeSimpleDiff,
+  simpleDiffSignature,
+  simpleDiffsEqual,
+} from '../src/sync/simple-diff';
 import { LocalFileItem, RemoteFileItem } from '../src/types';
 
 function local(path: string, mtimeMs: number, size: number): LocalFileItem {
@@ -72,5 +76,28 @@ describe('computeSimpleDiff', () => {
     );
     expect(result.localOnly.map((e) => e.path)).toEqual(['a.md', 'b.md']);
     expect(result.remoteOnly.map((e) => e.path)).toEqual(['c.md', 'd.md']);
+  });
+
+  it('compares signatures order-independently', () => {
+    const a = computeSimpleDiff(
+      [local('b.md', 1000, 1), local('a.md', 1000, 1)],
+      []
+    );
+    const b = computeSimpleDiff(
+      [local('a.md', 1000, 1), local('b.md', 1000, 1)],
+      []
+    );
+    expect(simpleDiffSignature(a)).toBe(simpleDiffSignature(b));
+    expect(simpleDiffsEqual(a, b)).toBe(true);
+  });
+
+  it('detects stale index when real mtime differs', () => {
+    const remoteFiles = [remote('note.md', 1_700_000_000_000, 10)];
+    const indexFiles = [local('note.md', 1_700_000_000_000, 10)];
+    const diskFiles = [local('note.md', 1_700_000_500_000, 10)];
+    expect(simpleDiffsEqual(
+      computeSimpleDiff(indexFiles, remoteFiles),
+      computeSimpleDiff(diskFiles, remoteFiles)
+    )).toBe(false);
   });
 });

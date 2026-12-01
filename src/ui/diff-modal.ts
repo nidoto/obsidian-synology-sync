@@ -36,8 +36,8 @@ export class DiffModal extends Modal {
 
   private async load(): Promise<void> {
     try {
-      const { plan, remoteSource } = await this.plugin.buildDiffPreview();
-      this.renderPlan(plan, remoteSource);
+      const { plan, remoteSource, indexMismatch } = await this.plugin.buildDiffPreview();
+      this.renderPlan(plan, remoteSource, indexMismatch);
     } catch (e: unknown) {
       const errMsg = e instanceof Error ? e.message : String(e);
       this.contentEl.empty();
@@ -53,9 +53,23 @@ export class DiffModal extends Modal {
 
   private renderPlan(
     plan: SimpleDiffResult,
-    remoteSource: 'snapshot' | 'list'
+    remoteSource: 'snapshot' | 'list',
+    indexMismatch: boolean
   ): void {
     this.contentEl.empty();
+
+    if (indexMismatch) {
+      const warningEl = this.contentEl.createEl('p', {
+        text: msg(
+          'Unrecorded local changes detected; forced a full rescan.',
+          '检测到本地文件变更未记录，已强制重新扫描。'
+        ),
+      });
+      warningEl.setCssStyles({
+        color: 'var(--text-warning)',
+        fontWeight: '600',
+      });
+    }
 
     const total = plan.localOnly.length + plan.remoteOnly.length + plan.different.length;
     const sourceText =

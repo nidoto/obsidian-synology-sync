@@ -20,6 +20,7 @@ import {
   RemoteFileItem,
   RecoveryMode,
   SyncActionItem,
+  DiffResult,
 } from './types';
 import { RecoveryModal, SynologySyncSettingTab } from './settings/settings-tab';
 import { QuickConnectResolver, ServRequestItem } from './syno/qc-resolver';
@@ -66,10 +67,29 @@ import {
   serializeCloudSnapshot,
   snapshotEntriesFromIndex,
 } from './sync/cloud-snapshot';
-import { computeSimpleDiff, SimpleDiffResult } from './sync/simple-diff';
+import { computeSimpleDiff, simpleDiffsEqual, SimpleDiffResult } from './sync/simple-diff';
 import { msg } from './i18n';
 
 const LOG_FILE_MAX_BYTES = 1024 * 1024;
+
+/** Order-independent signature of a full diff, used by the fast-vs-full scan check. */
+function diffActionSignature(diff: DiffResult): string {
+  const parts: string[] = [];
+  const push = (label: string, items?: SyncActionItem[]) => {
+    for (const item of items ?? []) parts.push(`${label}:${item.path}`);
+  };
+  push('folder-rename', diff.folderRenames);
+  push('rename', diff.renames);
+  push('rename-conflict', diff.renameConflicts);
+  push('upload', diff.uploads);
+  push('download', diff.downloads);
+  push('conflict', diff.conflicts);
+  push('snapshot-conflict', diff.snapshotConflicts);
+  push('delete-remote', diff.deletesRemote);
+  push('delete-local', diff.deletesLocal);
+  push('skip', diff.skips);
+  return parts.sort().join('\n');
+}
 
 interface PersistedPluginData {
   settings?: Partial<SynoSyncSettings>;
@@ -524,9 +544,25 @@ export default class SynologySyncPlugin extends Plugin {
     new DiffModal(this.app, this).open();
   }
 
+  /** Local files as recorded by the sync index (fast path; may be stale). */
+  private getIndexLocalFiles(): LocalFileItem[] {
+    const effectiveIgnore = this.getEffectiveIgnorePatterns();
+    const snapshotPrefix = `${CLOUD_SNAPSHOT_FOLDER_NAME}/`;
+    const files: LocalFileItem[] = [];
+    for (const [path, entry] of Object.entries(this.syncIndex)) {
+      if (!entry || entry.deleted || entry.preservedRemote) continue;
+      if (!path || isIgnored(path, effectiveIgnore) || path.startsWith(snapshotPrefix)) {
+        continue;
+      }
+      files.push({ path, mtime: entry.localMtime, size: entry.size });
+    }
+    return files;
+  }
+
   async buildDiffPreview(): Promise<{
     plan: SimpleDiffResult;
     remoteSource: 'snapshot' | 'list';
+    indexMismatch: boolean;
   }> {
     const effectiveIgnore = this.getEffectiveIgnorePatterns();
     const snapshotPrefix = `${CLOUD_SNAPSHOT_FOLDER_NAME}/`;
@@ -536,13 +572,23 @@ export default class SynologySyncPlugin extends Plugin {
     );
     const { remoteFiles, remoteSource } =
       await this.fetchRemoteFilesWithSessionFallback(effectiveIgnore);
+
+    // Fast check trusts the sync index; the full scan reads real mtime/size from disk.
+    const indexLocalFiles = this.getIndexLocalFiles();
+    const fastPlan = computeSimpleDiff(indexLocalFiles, remoteFiles);
     const plan = computeSimpleDiff(localFiles, remoteFiles);
+    const indexMismatch =
+      indexLocalFiles.length > 0 && !simpleDiffsEqual(fastPlan, plan);
+    if (indexMismatch) {
+      this.appendLog('检测到本地文件变更未记录，已强制重新扫描。');
+    }
+
     this.appendLog(
       `差异对比完成 (${
         remoteSource === 'snapshot' ? '云端快照' : '全量扫描'
       }): 本地独有 ${plan.localOnly.length}, 云端独有 ${plan.remoteOnly.length}, 内容不同 ${plan.different.length}`
     );
-    return { plan, remoteSource };
+    return { plan, remoteSource, indexMismatch };
   }
 
   private splitRelativePath(path: string): { dir: string; name: string } {
@@ -1665,6 +1711,8 @@ export default class SynologySyncPlugin extends Plugin {
       }
 
       // Compute diff (with optional safe baselineless content check after peer rebuild)
+      // Double insurance: the index-based fast result must match the real full scan;
+      // when it does not (e.g. a file edited outside Obsidian), the full scan wins.
       let diff = computeDiff(
         localFiles,
         filteredRemoteFiles,
@@ -1673,6 +1721,27 @@ export default class SynologySyncPlugin extends Plugin {
         pendingOperations,
         { remoteFromSnapshot: remoteSource === 'snapshot' }
       );
+      const indexLocalFiles = this.getIndexLocalFiles();
+      if (indexLocalFiles.length > 0) {
+        const fastDiff = computeDiff(
+          indexLocalFiles,
+          filteredRemoteFiles,
+          effectiveIgnore,
+          baselineForDiff,
+          pendingOperations,
+          { remoteFromSnapshot: remoteSource === 'snapshot' }
+        );
+        if (diffActionSignature(fastDiff) !== diffActionSignature(diff)) {
+          this.appendLog('检测到本地文件变更未记录，已强制重新扫描。');
+          new Notice(
+            msg(
+              'Unrecorded local changes detected; forced a full rescan.',
+              '检测到本地文件变更未记录，已强制重新扫描。'
+            ),
+            8000
+          );
+        }
+      }
       let managerIndex: SyncIndex = baselineForDiff;
       if (forceContentReconcile) {
         const seedIndex: SyncIndex = {};
