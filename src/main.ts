@@ -58,11 +58,15 @@ import {
 } from './sync/recovery-manager';
 import { SyncManager, SyncProgress, VaultAdapter } from './sync/sync-manager';
 import { SyncProgressModal } from './ui/sync-progress-modal';
+import { DiffModal } from './ui/diff-modal';
 import {
   entriesToRemoteFiles,
   isCloudSnapshotSuspicious,
   parseCloudSnapshot,
+  serializeCloudSnapshot,
+  snapshotEntriesFromIndex,
 } from './sync/cloud-snapshot';
+import { computeSimpleDiff, SimpleDiffResult } from './sync/simple-diff';
 import { msg } from './i18n';
 
 const LOG_FILE_MAX_BYTES = 1024 * 1024;
@@ -87,7 +91,7 @@ export default class SynologySyncPlugin extends Plugin {
   private hasPromptedConflictRecovery: boolean = false;
   private hasPromptedStaleClientWarning: boolean = false;
   private pendingOperations: PendingOperation[] = [];
-  private syncLogs: string[] = [];
+  syncLogs: string[] = [];
   private progressModal: SyncProgressModal | null = null;
   private progressModalVisible = false;
   private progressNotice: Notice | null = null;
@@ -505,6 +509,260 @@ export default class SynologySyncPlugin extends Plugin {
     this.appendLog(
       `云端快照已更新并校验通过: ${folder}/${CLOUD_SNAPSHOT_FILE_NAME} (${remoteInfo.size} 字节)`
     );
+  }
+
+  openDiffModal(): void {
+    if (this.isSyncing) {
+      new Notice(
+        msg(
+          'Sync or recovery is currently running. Please wait until it finishes.',
+          '当前正在同步或恢复中，请等待本次操作结束后再试。'
+        )
+      );
+      return;
+    }
+    new DiffModal(this.app, this).open();
+  }
+
+  async buildDiffPreview(): Promise<{
+    plan: SimpleDiffResult;
+    remoteSource: 'snapshot' | 'list';
+  }> {
+    const effectiveIgnore = this.getEffectiveIgnorePatterns();
+    const snapshotPrefix = `${CLOUD_SNAPSHOT_FOLDER_NAME}/`;
+    const localFiles = this.getLocalFiles().filter(
+      (file) =>
+        !isIgnored(file.path, effectiveIgnore) && !file.path.startsWith(snapshotPrefix)
+    );
+    const { remoteFiles, remoteSource } =
+      await this.fetchRemoteFilesWithSessionFallback(effectiveIgnore);
+    const plan = computeSimpleDiff(localFiles, remoteFiles);
+    this.appendLog(
+      `差异对比完成 (${
+        remoteSource === 'snapshot' ? '云端快照' : '全量扫描'
+      }): 本地独有 ${plan.localOnly.length}, 云端独有 ${plan.remoteOnly.length}, 内容不同 ${plan.different.length}`
+    );
+    return { plan, remoteSource };
+  }
+
+  private splitRelativePath(path: string): { dir: string; name: string } {
+    const idx = path.lastIndexOf('/');
+    return idx === -1
+      ? { dir: '', name: path }
+      : { dir: path.slice(0, idx), name: path.slice(idx + 1) };
+  }
+
+  async runForceOverride(mode: 'local' | 'remote'): Promise<void> {
+    if (this.isSyncing) {
+      new Notice(msg('Sync is already in progress.', '同步正在进行中，请稍候。'));
+      return;
+    }
+    if (!this.validateSettingsConfigured()) return;
+
+    this.ensureScopeAligned();
+    this.consumePendingOperations();
+
+    const modeLabel =
+      mode === 'local'
+        ? msg('Overriding remote with local', '以本地为准覆盖云端')
+        : msg('Overriding local with remote', '以云端为准覆盖本地');
+
+    this.isSyncing = true;
+    this.setStatusBar('syncing', `${modeLabel}...`);
+    await this.startOperationLog(`=== ${modeLabel} ===`);
+    this.appendLog(`目标目录: ${this.settings.remotePath}`);
+
+    const effectiveIgnore = this.getEffectiveIgnorePatterns();
+    const vaultAdapter = this.getVaultAdapter();
+    const remoteRoot = this.settings.remotePath.replace(/\/+$/, '');
+    const snapshotPrefix = `${CLOUD_SNAPSHOT_FOLDER_NAME}/`;
+    const errors: Array<{ path: string; error: string }> = [];
+    const recordError = (path: string, err: unknown) => {
+      const message = err instanceof Error ? err.message : String(err);
+      errors.push({ path, error: message });
+      this.appendLog(`错误: ${path}: ${message}`);
+    };
+
+    let uploaded = 0;
+    let downloaded = 0;
+    let deletedRemote = 0;
+    let trashedLocal = 0;
+
+    try {
+      new Notice(`${modeLabel}：正在获取双端文件列表...`);
+      const { client, remoteFiles } =
+        await this.fetchRemoteFilesWithSessionFallback(effectiveIgnore);
+      const remoteItems = remoteFiles.filter((file) => !file.isdir);
+      const localFiles = this.getLocalFiles().filter(
+        (file) =>
+          !isIgnored(file.path, effectiveIgnore) && !file.path.startsWith(snapshotPrefix)
+      );
+      const plan = computeSimpleDiff(localFiles, remoteItems);
+      const total =
+        mode === 'local'
+          ? plan.remoteOnly.length + plan.localOnly.length + plan.different.length
+          : plan.localOnly.length + plan.remoteOnly.length + plan.different.length;
+      let done = 0;
+      const step = (label: string, path: string) => {
+        done++;
+        this.appendLog(`${label} (${done}/${total}): ${path}`);
+        this.setStatusBar('syncing', `${label} (${done}/${total})`);
+        this.updateProgressNotice(`${label} (${done}/${total}): ${path}`);
+      };
+      this.appendLog(
+        `差异: 本地独有 ${plan.localOnly.length}, 云端独有 ${plan.remoteOnly.length}, 内容不同 ${plan.different.length}`
+      );
+
+      if (mode === 'local') {
+        const updatedIndex: SyncIndex = { ...this.syncIndex };
+
+        for (const item of plan.remoteOnly) {
+          try {
+            await client.deleteFile(
+              item.remote?.fullRemotePath ?? `${remoteRoot}/${item.path}`
+            );
+            delete updatedIndex[item.path];
+            deletedRemote++;
+          } catch (err: unknown) {
+            recordError(item.path, err);
+          }
+          step(msg('Deleting remote', '正在删除云端'), item.path);
+        }
+
+        for (const item of [...plan.localOnly, ...plan.different]) {
+          try {
+            const content = await vaultAdapter.readBinary(item.path);
+            const { dir, name } = this.splitRelativePath(item.path);
+            const folder = dir
+              ? await client.ensureRemoteFolder(remoteRoot, dir)
+              : remoteRoot;
+            const localMtime = item.local?.mtime ?? Date.now();
+            await client.uploadFile(folder, name, content, localMtime);
+            uploaded++;
+
+            let remoteMtime = localMtime;
+            let md5 = item.local?.md5;
+            const info = await client
+              .getRemoteFileInfo(`${folder}/${name}`)
+              .catch(() => null);
+            if (info) {
+              remoteMtime = info.mtime;
+              md5 = info.md5;
+            }
+            updatedIndex[item.path] = {
+              localMtime,
+              remoteMtime,
+              size: content.byteLength,
+              md5,
+            };
+          } catch (err: unknown) {
+            recordError(item.path, err);
+          }
+          step(msg('Uploading', '正在上传'), item.path);
+        }
+
+        this.syncIndex = updatedIndex;
+        await this.saveSettings();
+        this.appendLog('同步基准索引已更新，正在刷新云端快照...');
+        try {
+          const snapshotFolder = await client.ensureRemoteFolder(
+            remoteRoot,
+            CLOUD_SNAPSHOT_FOLDER_NAME
+          );
+          const entries = snapshotEntriesFromIndex(updatedIndex);
+          await client.uploadFile(
+            snapshotFolder,
+            CLOUD_SNAPSHOT_FILE_NAME,
+            serializeCloudSnapshot(entries),
+            Date.now()
+          );
+          this.appendLog(`云端快照已更新: ${entries.length} 项`);
+        } catch (snapshotErr: unknown) {
+          recordError(
+            `${CLOUD_SNAPSHOT_FOLDER_NAME}/${CLOUD_SNAPSHOT_FILE_NAME}`,
+            snapshotErr
+          );
+        }
+      } else {
+        for (const item of plan.localOnly) {
+          try {
+            await vaultAdapter.deleteFile(item.path);
+            trashedLocal++;
+          } catch (err: unknown) {
+            recordError(item.path, err);
+          }
+          step(msg('Trashing local', '正在移入回收站'), item.path);
+        }
+
+        const failedDownloads = new Set<string>();
+        for (const item of [...plan.remoteOnly, ...plan.different]) {
+          if (!item.remote) continue;
+          try {
+            const content = await client.downloadFile(item.remote.fullRemotePath);
+            await vaultAdapter.writeBinaryAtomic(item.path, content, item.remote.mtime);
+            downloaded++;
+          } catch (err: unknown) {
+            failedDownloads.add(item.path);
+            recordError(item.path, err);
+          }
+          step(msg('Downloading', '正在下载'), item.path);
+        }
+
+        const localAfter = new Map(
+          this.getLocalFiles().map((file) => [file.path, file])
+        );
+        const rebuilt: SyncIndex = {};
+        for (const remote of remoteItems) {
+          if (failedDownloads.has(remote.path)) continue;
+          const local = localAfter.get(remote.path);
+          rebuilt[remote.path] = {
+            localMtime: local?.mtime ?? remote.mtime,
+            remoteMtime: remote.mtime,
+            size: remote.size,
+            md5: remote.md5,
+          };
+        }
+        this.syncIndex = rebuilt;
+        await this.saveSettings();
+        this.appendLog(
+          `已按云端文件列表重建同步基准索引: ${Object.keys(rebuilt).length} 项`
+        );
+      }
+
+      const summary =
+        mode === 'local'
+          ? msg(
+              `Remote override complete: deleted ${deletedRemote} remote file(s), uploaded ${uploaded}, failed ${errors.length}.`,
+              `以本地为准完成：删除云端 ${deletedRemote} 个，上传 ${uploaded} 个，失败 ${errors.length} 个。`
+            )
+          : msg(
+              `Local override complete: moved ${trashedLocal} local file(s) to trash, downloaded ${downloaded}, failed ${errors.length}.`,
+              `以云端为准完成：本地移入回收站 ${trashedLocal} 个，下载 ${downloaded} 个，失败 ${errors.length} 个。`
+            );
+      this.appendLog(summary);
+      this.hideProgressNotice();
+      if (errors.length > 0) {
+        this.setStatusBar('partial-error');
+        new Notice(`${summary} ${errors[0].path}: ${errors[0].error}`, 12000);
+      } else {
+        this.setStatusBar('idle', 'Synced');
+        new Notice(summary, 10000);
+      }
+    } catch (e: unknown) {
+      this.hideProgressNotice();
+      this.setStatusBar('error');
+      const errMsg = e instanceof Error ? e.message : String(e);
+      this.appendLog(`${modeLabel}失败: ${errMsg}`);
+      if (e instanceof Error && e.stack) {
+        this.appendLog(`错误堆栈:\n${e.stack}`);
+      }
+      new Notice(`${modeLabel}失败：${errMsg}`, 12000);
+      console.error('[SynologySync] Force override failed:', e);
+      this.activeClient = null;
+    } finally {
+      this.hideProgressNotice();
+      this.isSyncing = false;
+    }
   }
 
   private updateProgressNotice(message: string, force = false): void {
@@ -1328,9 +1586,6 @@ export default class SynologySyncPlugin extends Plugin {
       true
     );
     await this.startOperationLog('=== 同步开始 ===');
-    if (this.settings.showDetailedProgress) {
-      this.openProgressModal();
-    }
     this.appendLog(`目标目录: ${this.settings.remotePath}`);
 
     const effectiveIgnore = this.getEffectiveIgnorePatterns();

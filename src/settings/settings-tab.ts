@@ -10,6 +10,7 @@ import {
 } from 'obsidian';
 import type SynologySyncPlugin from '../main';
 import { msg } from '../i18n';
+import { SyncProgressModal } from '../ui/sync-progress-modal';
 
 export class SynologySyncSettingTab extends PluginSettingTab {
   plugin: SynologySyncPlugin;
@@ -389,6 +390,27 @@ export class SynologySyncSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
+      .setName(msg('Diff & override', '差异对比与覆盖'))
+      .setHeading();
+
+    new Setting(containerEl)
+      .setName(msg('Compare local and remote', '对比本地与云端状态'))
+      .setDesc(
+        msg(
+          'List files that exist only locally, only remotely, or differ in mtime/size. From the panel you can merge safely or force one side to win.',
+          '列出本地独有、云端独有以及 mtime/size 不一致的文件，并在面板中选择安全合并或以某一端为准覆盖。'
+        )
+      )
+      .addButton((btn) =>
+        btn
+          .setButtonText(msg('Compare Local vs Cloud', '对比本地与云端状态'))
+          .setCta()
+          .onClick(() => {
+            this.plugin.openDiffModal();
+          })
+      );
+
+    new Setting(containerEl)
       .setName(msg('Sync diagnostics log', '同步诊断日志'))
       .setDesc(
         msg(
@@ -418,6 +440,22 @@ export class SynologySyncSettingTab extends PluginSettingTab {
           .setButtonText(msg('Safe recovery', '一键安全恢复'))
           .onClick(() => {
             this.plugin.openRecoveryModal();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName(msg('Live sync log', '同步实时日志'))
+      .setDesc(
+        msg(
+          'Open the log window on demand. Syncing itself runs silently and no longer opens it automatically.',
+          '按需打开实时日志弹窗。同步过程静默运行，不再自动弹出该窗口。'
+        )
+      )
+      .addButton((btn) =>
+        btn
+          .setButtonText(msg('Show log window', '显示日志弹窗'))
+          .onClick(() => {
+            new SyncProgressModal(this.app, this.plugin.syncLogs).open();
           })
       );
   }
