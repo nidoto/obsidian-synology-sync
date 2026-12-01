@@ -1,7 +1,14 @@
-import { DiffResult, SyncActionItem, SyncIndex } from '../types';
+import {
+  CLOUD_SNAPSHOT_FILE_NAME,
+  CLOUD_SNAPSHOT_FOLDER_NAME,
+  DiffResult,
+  SyncActionItem,
+  SyncIndex,
+} from '../types';
 import { SynologyApiClient } from '../syno/api-client';
 import { buffersEqual, stripConflictSuffixes } from './conflict-cleaner';
 import { isLegacy1970Timestamp } from './diff-engine';
+import { serializeCloudSnapshot, snapshotEntriesFromIndex } from './cloud-snapshot';
 
 
 export interface VaultAdapter {
@@ -18,17 +25,39 @@ export interface SyncReport {
   uploadedCount: number;
   downloadedCount: number;
   conflictCount: number;
+  renamedCount: number;
   deletedRemoteCount: number;
   deletedLocalCount: number;
   errors: Array<{ path: string; error: string }>;
   updatedIndex?: SyncIndex;
 }
 
+export type SyncProgressPhase = 'rename' | 'upload' | 'download' | 'conflict' | 'delete';
+
+export interface SyncProgress {
+  phase: SyncProgressPhase;
+  path: string;
+}
+
+export type SyncProgressCallback = (progress: SyncProgress) => void;
+
 const CONCURRENCY_LIMIT = 3;
 const LARGE_FILE_THRESHOLD_BYTES = 10 * 1024 * 1024; // 10 MB
 
 function formatError(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+function splitRelPath(path: string): { dir: string; name: string } {
+  const idx = path.lastIndexOf('/');
+  return idx === -1 ? { dir: '', name: path } : { dir: path.slice(0, idx), name: path.slice(idx + 1) };
+}
+
+function makeConflictName(fileName: string, timestamp: string): string {
+  const extIdx = fileName.lastIndexOf('.');
+  const base = extIdx > 0 ? fileName.slice(0, extIdx) : fileName;
+  const ext = extIdx > 0 ? fileName.slice(extIdx) : '';
+  return `${base} (conflict-syno-${timestamp})${ext}`;
 }
 
 async function runConcurrent<T>(
@@ -68,9 +97,43 @@ export class SyncManager {
     this.currentIndex = currentIndex ? { ...currentIndex } : {};
   }
 
+  /**
+   * Moves/renames a remote entry so `oldFullRemotePath` becomes `newRelativePath` under the
+   * vault root. Cross-folder moves use CopyMove; basename changes use FileStation.Rename.
+   */
+  async renameRemote(oldFullRemotePath: string, newRelativePath: string): Promise<void> {
+    const cleanRel = newRelativePath.replace(/\\/g, '/').replace(/^\/+/, '');
+    const slashIdx = cleanRel.lastIndexOf('/');
+    const relDir = slashIdx !== -1 ? cleanRel.slice(0, slashIdx) : '';
+    const newName = slashIdx !== -1 ? cleanRel.slice(slashIdx + 1) : cleanRel;
+
+    const oldSlashIdx = oldFullRemotePath.lastIndexOf('/');
+    const oldDir = oldSlashIdx !== -1 ? oldFullRemotePath.slice(0, oldSlashIdx) : '';
+    const oldName =
+      oldSlashIdx !== -1 ? oldFullRemotePath.slice(oldSlashIdx + 1) : oldFullRemotePath;
+
+    const destDir = relDir ? `${this.remoteRoot}/${relDir}` : this.remoteRoot;
+    if (relDir) {
+      await this.client.ensureRemoteFolder(this.remoteRoot, relDir);
+    }
+
+    if (oldDir === destDir) {
+      if (oldName !== newName) {
+        await this.client.renameFile(oldFullRemotePath, newName);
+      }
+      return;
+    }
+
+    await this.client.moveFiles([oldFullRemotePath], destDir);
+    if (oldName !== newName) {
+      await this.client.renameFile(`${destDir}/${oldName}`, newName);
+    }
+  }
+
   async executeSync(
     diff: DiffResult,
-    onCheckpoint?: (snapshot: SyncIndex) => Promise<void> | void
+    onCheckpoint?: (snapshot: SyncIndex) => Promise<void> | void,
+    onProgress?: SyncProgressCallback
   ): Promise<SyncReport> {
     if (this.isRunning) {
       throw new Error('Sync is already in progress.');
@@ -83,6 +146,7 @@ export class SyncManager {
       uploadedCount: 0,
       downloadedCount: 0,
       conflictCount: 0,
+      renamedCount: 0,
       deletedRemoteCount: 0,
       deletedLocalCount: 0,
       errors: [],
@@ -96,7 +160,123 @@ export class SyncManager {
     };
 
     try {
-      // 1. Process Uploads (concurrency 3 for normal files, sequential 1 for >10MB files to reduce mobile memory pressure)
+      // 1. Process Folder Renames first: one server-side move per folder, no per-file requests
+      const folderRenames = diff.folderRenames || [];
+      for (const item of folderRenames) {
+        if (!item.oldPath) continue;
+        try {
+          const cleanOld = item.oldPath.replace(/^\/+|\/+$/g, '');
+          const cleanNew = item.path.replace(/^\/+|\/+$/g, '');
+          await this.renameRemote(`${this.remoteRoot}/${cleanOld}`, cleanNew);
+
+          // Re-key baseline entries under the folder prefix without touching the NAS again
+          const oldPrefix = `${cleanOld}/`;
+          const newPrefix = `${cleanNew}/`;
+          for (const key of Object.keys(updatedIndex)) {
+            if (!key.startsWith(oldPrefix)) continue;
+            const entry = updatedIndex[key];
+            delete updatedIndex[key];
+            updatedIndex[`${newPrefix}${key.slice(oldPrefix.length)}`] = entry;
+          }
+          report.renamedCount++;
+        } catch (e: unknown) {
+          report.errors.push({ path: item.path, error: formatError(e) });
+        }
+        onProgress?.({ phase: 'rename', path: item.path });
+      }
+      if (folderRenames.length > 0) await checkpoint();
+
+      // 2. Process File Renames (server-side move/rename, baseline re-keyed locally)
+      const renames = diff.renames || [];
+      for (const item of renames) {
+        if (!item.remote || !item.oldPath) continue;
+        try {
+          await this.renameRemote(item.remote.fullRemotePath, item.path);
+
+          const previous = updatedIndex[item.oldPath];
+          delete updatedIndex[item.oldPath];
+          updatedIndex[item.path] = previous
+            ? { ...previous }
+            : {
+                localMtime: item.local?.mtime ?? Date.now(),
+                remoteMtime: item.remote.mtime,
+                size: item.local?.size ?? item.remote.size,
+                md5: item.local?.md5 ?? item.remote.md5,
+              };
+          report.renamedCount++;
+        } catch (e: unknown) {
+          report.errors.push({ path: item.path, error: formatError(e) });
+        }
+        onProgress?.({ phase: 'rename', path: item.path });
+      }
+      if (renames.length > 0) await checkpoint();
+
+      // 3. Rename conflicts: mirror the untouched remote copy into a local conflict copy and
+      //    upload it, so both the renamed local tree and the changed remote tree survive.
+      const renameConflicts = diff.renameConflicts || [];
+      if (renameConflicts.length > 0) {
+        const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        for (const item of renameConflicts) {
+          const files = item.remoteFiles || (item.remote ? [item.remote] : []);
+          if (!item.oldPath || files.length === 0) continue;
+
+          const isFolder = files.length > 1 || files.some((f) => f.path !== item.oldPath);
+          const { dir: oldDir, name: oldName } = splitRelPath(item.oldPath);
+          const conflictName = makeConflictName(oldName, timestamp);
+          const conflictRoot = oldDir ? `${oldDir}/${conflictName}` : conflictName;
+
+          for (const file of files) {
+            // OOM guard: very large remote files stay remote-only, untouched
+            if (file.size > LARGE_FILE_THRESHOLD_BYTES) continue;
+            try {
+              const localPath = isFolder
+                ? `${conflictRoot}/${file.path.slice(item.oldPath.length + 1)}`
+                : oldDir
+                  ? `${oldDir}/${conflictName}`
+                  : conflictName;
+              const { dir: uploadDir, name: uploadName } = splitRelPath(localPath);
+              const remoteFolder = uploadDir ? `${this.remoteRoot}/${uploadDir}` : this.remoteRoot;
+
+              const content = await this.client.downloadFile(file.fullRemotePath);
+              const writtenMtime = await this.vault.writeBinaryAtomic(localPath, content, file.mtime);
+              await this.client.uploadFile(remoteFolder, uploadName, content, file.mtime);
+
+              const remoteInfo =
+                typeof this.client.getRemoteFileInfo === 'function'
+                  ? await this.client.getRemoteFileInfo(`${remoteFolder}/${uploadName}`).catch(() => null)
+                  : null;
+              updatedIndex[localPath] = {
+                localMtime:
+                  typeof writtenMtime === 'number' && Number.isFinite(writtenMtime) && writtenMtime > 0
+                    ? writtenMtime
+                    : Date.now(),
+                remoteMtime: remoteInfo?.mtime || file.mtime,
+                size: content.byteLength,
+                md5: remoteInfo?.md5 || file.md5,
+              };
+            } catch (e: unknown) {
+              report.errors.push({ path: file.path, error: formatError(e) });
+            }
+          }
+
+          // Keep the remote originals without resurrecting or deleting them on later syncs
+          for (const file of files) {
+            const previous = updatedIndex[file.path];
+            updatedIndex[file.path] = {
+              localMtime: previous?.localMtime ?? file.mtime,
+              remoteMtime: file.mtime,
+              size: file.size,
+              md5: previous?.md5 ?? file.md5,
+              preservedRemote: true,
+            };
+          }
+          report.conflictCount++;
+          onProgress?.({ phase: 'conflict', path: item.path });
+        }
+        await checkpoint();
+      }
+
+      // 4. Process Uploads (concurrency 3 for normal files, sequential 1 for >10MB files to reduce mobile memory pressure)
       const uploads = diff.uploads || [];
       const uploadOne = async (item: SyncActionItem) => {
         try {
@@ -133,6 +313,7 @@ export class SyncManager {
         } catch (e: unknown) {
           report.errors.push({ path: item.path, error: formatError(e) });
         }
+        onProgress?.({ phase: 'upload', path: item.path });
       };
 
       const normalUploads = uploads.filter(
@@ -145,7 +326,7 @@ export class SyncManager {
       await runConcurrent(largeUploads, 1, uploadOne);
       if (uploads.length > 0) await checkpoint();
 
-      // 2. Process Downloads (concurrency 3 for normal files, sequential 1 for >10MB files)
+      // 5. Process Downloads (concurrency 3 for normal files, sequential 1 for >10MB files)
       const downloads = diff.downloads || [];
       const downloadOne = async (item: SyncActionItem) => {
         if (!item.remote) return;
@@ -172,6 +353,7 @@ export class SyncManager {
         } catch (e: unknown) {
           report.errors.push({ path: item.path, error: formatError(e) });
         }
+        onProgress?.({ phase: 'download', path: item.path });
       };
 
       const normalDownloads = downloads.filter(
@@ -184,7 +366,7 @@ export class SyncManager {
       await runConcurrent(largeDownloads, 1, downloadOne);
       if (downloads.length > 0) await checkpoint();
 
-      // 3. Process Conflicts (short-circuit identical bytes; otherwise save backup copy, push both safely & update index)
+      // 6. Process Conflicts (short-circuit identical bytes; otherwise save backup copy, push both safely & update index)
       const conflicts = diff.conflicts || [];
       for (const item of conflicts) {
         if (!item.remote) continue;
@@ -305,25 +487,91 @@ export class SyncManager {
         } catch (e: unknown) {
           report.errors.push({ path: item.path, error: formatError(e) });
         }
+        onProgress?.({ phase: 'conflict', path: item.path });
       }
       if (conflicts.length > 0) await checkpoint();
 
-      // 4. Process Remote Deletions
+      // 6b. Snapshot/remote mismatch: never delete the local note. Preserve it as a
+      // (conflict-syno-...) copy and keep the cloud tree aligned with the actual NAS state.
+      const snapshotConflicts = diff.snapshotConflicts || [];
+      for (const item of snapshotConflicts) {
+        if (!item.local) continue;
+        try {
+          const content = await this.vault.readBinary(item.path);
+          const { dir, name } = splitRelPath(item.path);
+          const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+          const conflictName = makeConflictName(name, timestamp);
+          const conflictPath = dir ? `${dir}/${conflictName}` : conflictName;
+          const writtenMtime = await this.vault.writeBinaryAtomic(
+            conflictPath,
+            content,
+            item.local.mtime
+          );
+          const localMtime =
+            typeof writtenMtime === 'number' &&
+            Number.isFinite(writtenMtime) &&
+            writtenMtime > 0
+              ? writtenMtime
+              : item.local.mtime || Date.now();
+
+          try {
+            const uploadMtime = item.local.mtime || Date.now();
+            const folder = dir
+              ? await this.client.ensureRemoteFolder(this.remoteRoot, dir)
+              : this.remoteRoot;
+            await this.client.uploadFile(folder, conflictName, content, uploadMtime);
+            const conflictInfo =
+              typeof this.client.getRemoteFileInfo === 'function'
+                ? await this.client
+                    .getRemoteFileInfo(`${folder}/${conflictName}`)
+                    .catch(() => null)
+                : null;
+            updatedIndex[conflictPath] = {
+              localMtime,
+              remoteMtime: conflictInfo?.mtime || uploadMtime,
+              size: content.byteLength,
+              md5: conflictInfo?.md5 || item.local.md5,
+            };
+          } catch (uploadErr: unknown) {
+            // Local conflict copy is safe on disk; next sync uploads it as a new file
+            report.errors.push({ path: conflictPath, error: formatError(uploadErr) });
+          }
+
+          await this.vault.deleteFile(item.path);
+          delete updatedIndex[item.path];
+          report.conflictCount++;
+        } catch (e: unknown) {
+          report.errors.push({ path: item.path, error: formatError(e) });
+        }
+        onProgress?.({ phase: 'conflict', path: item.path });
+      }
+      if (snapshotConflicts.length > 0) await checkpoint();
+
+      // 7. Process Remote Deletions (keep a tombstone so remote copies cannot resurrect deleted notes)
       const deletesRemote = diff.deletesRemote || [];
       for (const item of deletesRemote) {
         try {
           const fullPath =
             item.remote?.fullRemotePath || `${this.remoteRoot}/${item.path}`;
           await this.client.deleteFile(fullPath);
-          delete updatedIndex[item.path];
+          const previous = updatedIndex[item.path];
+          updatedIndex[item.path] = {
+            localMtime: previous?.localMtime ?? item.remote?.mtime ?? Date.now(),
+            remoteMtime: previous?.remoteMtime ?? item.remote?.mtime ?? Date.now(),
+            size: previous?.size ?? item.remote?.size ?? 0,
+            md5: previous?.md5 ?? item.remote?.md5,
+            deleted: true,
+            deletedAt: Date.now(),
+          };
           report.deletedRemoteCount++;
         } catch (e: unknown) {
           report.errors.push({ path: item.path, error: formatError(e) });
         }
+        onProgress?.({ phase: 'delete', path: item.path });
       }
       if (deletesRemote.length > 0) await checkpoint();
 
-      // 5. Process Local Deletions
+      // 8. Process Local Deletions
       const deletesLocal = diff.deletesLocal || [];
       for (const item of deletesLocal) {
         try {
@@ -333,10 +581,11 @@ export class SyncManager {
         } catch (e: unknown) {
           report.errors.push({ path: item.path, error: formatError(e) });
         }
+        onProgress?.({ phase: 'delete', path: item.path });
       }
       if (deletesLocal.length > 0) await checkpoint();
 
-      // 6. Record/refresh Skips into baseline index so converged files stay up-to-date
+      // 9. Record/refresh Skips into baseline index so converged files stay up-to-date
       const skips = diff.skips || [];
       for (const item of skips) {
         if (item.local && item.remote) {
@@ -346,6 +595,29 @@ export class SyncManager {
             size: item.local.size,
             md5: item.local.md5 || item.remote.md5,
           };
+        }
+      }
+
+      // 10. Refresh the cloud tree snapshot so the next cycle skips the slow List API
+      if (
+        report.errors.length === 0 &&
+        typeof this.client.ensureRemoteFolder === 'function' &&
+        typeof this.client.uploadFile === 'function'
+      ) {
+        try {
+          const snapshotFolder = await this.client.ensureRemoteFolder(
+            this.remoteRoot,
+            CLOUD_SNAPSHOT_FOLDER_NAME
+          );
+          const entries = snapshotEntriesFromIndex(updatedIndex);
+          await this.client.uploadFile(
+            snapshotFolder,
+            CLOUD_SNAPSHOT_FILE_NAME,
+            serializeCloudSnapshot(entries),
+            Date.now()
+          );
+        } catch (snapshotErr: unknown) {
+          console.warn('[SynologySync] Failed to refresh cloud snapshot:', snapshotErr);
         }
       }
     } finally {

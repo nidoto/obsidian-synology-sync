@@ -117,6 +117,9 @@ export async function reconcileBaselineFreeDiff(
     conflicts: [],
     deletesRemote: [...diff.deletesRemote],
     deletesLocal: [...diff.deletesLocal],
+    renames: [...(diff.renames || [])],
+    folderRenames: [...(diff.folderRenames || [])],
+    renameConflicts: [...(diff.renameConflicts || [])],
     skips: [...diff.skips],
   };
 

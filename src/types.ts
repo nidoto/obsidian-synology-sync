@@ -3,20 +3,32 @@ export interface SynoSyncSettings {
   lanAddress: string;
   account: string;
   password: string;
+  otpCode: string;
+  deviceId?: string;
+  deviceName?: string;
   remotePath: string;
   autoSyncOnStartup: boolean;
   syncIntervalMinutes: number; // 0 = disabled, 5, 15, 30
+  showDetailedProgress: boolean;
   ignorePatterns: string[];
 }
+
+export const DEFAULT_DEVICE_NAME = 'Obsidian_Sync';
+
+/** Remote tree snapshot used to skip recursive List API calls on large vaults. */
+export const CLOUD_SNAPSHOT_FOLDER_NAME = '_synology-sync';
+export const CLOUD_SNAPSHOT_FILE_NAME = '.syno-tree-snapshot.json';
 
 export const DEFAULT_SETTINGS: SynoSyncSettings = {
   quickConnectId: '',
   lanAddress: '',
   account: '',
   password: '',
+  otpCode: '',
   remotePath: '/homes',
   autoSyncOnStartup: true,
   syncIntervalMinutes: 0,
+  showDetailedProgress: true,
   ignorePatterns: [
     '.DS_Store',
     'Thumbs.db',
@@ -24,6 +36,11 @@ export const DEFAULT_SETTINGS: SynoSyncSettings = {
     '.git/**',
     '#recycle/**',
     '@eaDir/**',
+    '_synology-sync/**',
+    '__pycache__/**',
+    'node_modules/**',
+    '.venv/**',
+    '.syno-tree-snapshot.json',
     '*.tmp',
   ],
 };
@@ -44,14 +61,37 @@ export interface LocalFileItem {
   md5?: string;
 }
 
-export type SyncActionType = 'upload' | 'download' | 'conflict' | 'delete_remote' | 'delete_local' | 'skip';
+export type SyncActionType =
+  | 'upload'
+  | 'download'
+  | 'conflict'
+  | 'delete_remote'
+  | 'delete_local'
+  | 'rename_remote'
+  | 'skip';
 
 export interface SyncActionItem {
   path: string;
   action: SyncActionType;
   local?: LocalFileItem;
   remote?: RemoteFileItem;
+  oldPath?: string;
+  remoteFiles?: RemoteFileItem[];
   reason?: string;
+}
+
+export type PendingOperationType = 'rename' | 'delete' | 'create';
+
+/**
+ * A vault operation captured between sync cycles. Only renames feed the optimistic-lock
+ * pipeline; creates/deletes stay recorded for observability and ordering.
+ */
+export interface PendingOperation {
+  type: PendingOperationType;
+  path: string;
+  oldPath?: string;
+  isDir?: boolean;
+  at: number;
 }
 
 export interface SyncIndexEntry {
@@ -59,6 +99,10 @@ export interface SyncIndexEntry {
   remoteMtime: number;
   size: number;
   md5?: string;
+  deleted?: boolean;
+  deletedAt?: number;
+  /** Remote-only copy intentionally kept after a rename conflict (never delete or download it). */
+  preservedRemote?: boolean;
 }
 
 export type SyncIndex = Record<string, SyncIndexEntry>;
@@ -69,6 +113,11 @@ export interface DiffResult {
   conflicts: SyncActionItem[];
   deletesRemote: SyncActionItem[];
   deletesLocal: SyncActionItem[];
+  renames?: SyncActionItem[];
+  folderRenames?: SyncActionItem[];
+  renameConflicts?: SyncActionItem[];
+  /** Files whose remote copy vanished from the (possibly stale) snapshot: keep local as conflict copy. */
+  snapshotConflicts?: SyncActionItem[];
   skips: SyncActionItem[];
 }
 

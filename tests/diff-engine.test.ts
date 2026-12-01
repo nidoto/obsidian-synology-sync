@@ -7,7 +7,7 @@ import {
   resolveSyncIndexForScope,
   shouldResetLegacyIndex,
 } from '../src/sync/diff-engine';
-import { LocalFileItem, RemoteFileItem } from '../src/types';
+import { LocalFileItem, PendingOperation, RemoteFileItem } from '../src/types';
 
 const T_BASE = 1730000000000;
 const T_NEWER = 1730000010000;
@@ -317,6 +317,216 @@ describe('DiffEngine', () => {
       expect(diff.deletesLocal).toHaveLength(1);
       expect(diff.deletesLocal[0].path).toBe('deleted_remotely.md');
       expect(diff.uploads).toHaveLength(0);
+    });
+
+    it('should detect a local rename and emit a remote rename instead of upload + delete', () => {
+      const local: LocalFileItem[] = [{ path: 'notes/renamed.md', mtime: T_BASE, size: 100 }];
+      const remote: RemoteFileItem[] = [
+        {
+          path: 'notes/old-name.md',
+          fullRemotePath: '/vault/notes/old-name.md',
+          isdir: false,
+          mtime: T_BASE,
+          size: 100,
+        },
+      ];
+      const index = {
+        'notes/old-name.md': { localMtime: T_BASE, remoteMtime: T_BASE, size: 100 },
+      };
+
+      const diff = computeDiff(local, remote, [], index);
+      expect(diff.renames).toHaveLength(1);
+      expect(diff.renames?.[0].path).toBe('notes/renamed.md');
+      expect(diff.renames?.[0].oldPath).toBe('notes/old-name.md');
+      expect(diff.uploads).toHaveLength(0);
+      expect(diff.deletesRemote).toHaveLength(0);
+      expect(diff.downloads).toHaveLength(0);
+    });
+
+    it('should keep upload + delete when several deleted files share the same size and mtime', () => {
+      const local: LocalFileItem[] = [{ path: 'b.md', mtime: T_BASE, size: 10 }];
+      const remote: RemoteFileItem[] = [
+        { path: 'a1.md', fullRemotePath: '/vault/a1.md', isdir: false, mtime: T_BASE, size: 10 },
+        { path: 'a2.md', fullRemotePath: '/vault/a2.md', isdir: false, mtime: T_BASE, size: 10 },
+      ];
+      const index = {
+        'a1.md': { localMtime: T_BASE, remoteMtime: T_BASE, size: 10 },
+        'a2.md': { localMtime: T_BASE, remoteMtime: T_BASE, size: 10 },
+      };
+
+      const diff = computeDiff(local, remote, [], index);
+      expect(diff.renames).toHaveLength(0);
+      expect(diff.uploads).toHaveLength(1);
+      expect(diff.deletesRemote).toHaveLength(2);
+    });
+
+    it('should collapse a renamed folder into a single folderRenames entry', () => {
+      const local: LocalFileItem[] = [
+        { path: '2027/a.md', mtime: T_BASE, size: 100 },
+        { path: '2027/sub/b.md', mtime: T_BASE, size: 200 },
+      ];
+      const remote: RemoteFileItem[] = [
+        { path: '2026/a.md', fullRemotePath: '/vault/2026/a.md', isdir: false, mtime: T_BASE, size: 100 },
+        { path: '2026/sub/b.md', fullRemotePath: '/vault/2026/sub/b.md', isdir: false, mtime: T_BASE, size: 200 },
+      ];
+      const index = {
+        '2026/a.md': { localMtime: T_BASE, remoteMtime: T_BASE, size: 100 },
+        '2026/sub/b.md': { localMtime: T_BASE, remoteMtime: T_BASE, size: 200 },
+      };
+
+      const diff = computeDiff(local, remote, [], index);
+      expect(diff.folderRenames).toHaveLength(1);
+      expect(diff.folderRenames?.[0].path).toBe('2027');
+      expect(diff.folderRenames?.[0].oldPath).toBe('2026');
+      expect(diff.renames).toHaveLength(0);
+      expect(diff.uploads).toHaveLength(0);
+      expect(diff.deletesRemote).toHaveLength(0);
+      expect(diff.downloads).toHaveLength(0);
+    });
+
+    it('should fall back to uploads when the renamed folder is absent from the remote', () => {
+      const local: LocalFileItem[] = [
+        { path: '2027/a.md', mtime: T_BASE, size: 100 },
+        { path: '2027/sub/b.md', mtime: T_BASE, size: 200 },
+      ];
+      const index = {
+        '2026/a.md': { localMtime: T_BASE, remoteMtime: T_BASE, size: 100 },
+        '2026/sub/b.md': { localMtime: T_BASE, remoteMtime: T_BASE, size: 200 },
+      };
+
+      const diff = computeDiff(local, [], [], index);
+      expect(diff.folderRenames).toHaveLength(0);
+      expect(diff.uploads).toHaveLength(2);
+    });
+
+    it('should batch a folder rename recorded by vault events and still upload edited files', () => {
+      const local: LocalFileItem[] = [
+        { path: '2027/a.md', mtime: T_BASE, size: 100 },
+        { path: '2027/helloworld.md', mtime: T_NEWER, size: 130 },
+      ];
+      const remote: RemoteFileItem[] = [
+        { path: '2026/a.md', fullRemotePath: '/vault/2026/a.md', isdir: false, mtime: T_BASE, size: 100 },
+        { path: '2026/helloworld.md', fullRemotePath: '/vault/2026/helloworld.md', isdir: false, mtime: T_BASE, size: 100 },
+      ];
+      const index = {
+        '2026/a.md': { localMtime: T_BASE, remoteMtime: T_BASE, size: 100 },
+        '2026/helloworld.md': { localMtime: T_BASE, remoteMtime: T_BASE, size: 100 },
+      };
+      const pending: PendingOperation[] = [
+        { type: 'rename', path: '2027', oldPath: '2026', isDir: true, at: T_NEWER },
+      ];
+
+      const diff = computeDiff(local, remote, [], index, pending);
+      expect(diff.folderRenames).toHaveLength(1);
+      expect(diff.folderRenames?.[0].oldPath).toBe('2026');
+      expect(diff.folderRenames?.[0].path).toBe('2027');
+      // Only the edited note is re-uploaded after the folder move
+      expect(diff.uploads.map((u) => u.path)).toEqual(['2027/helloworld.md']);
+      expect(diff.deletesRemote).toHaveLength(0);
+      expect(diff.renameConflicts).toHaveLength(0);
+    });
+
+    it('should keep both sides when the remote folder changed since the last sync', () => {
+      const local: LocalFileItem[] = [
+        { path: '2027/a.md', mtime: T_BASE, size: 100 },
+      ];
+      const remote: RemoteFileItem[] = [
+        { path: '2026/a.md', fullRemotePath: '/vault/2026/a.md', isdir: false, mtime: T_NEWER, size: 120 },
+      ];
+      const index = {
+        '2026/a.md': { localMtime: T_BASE, remoteMtime: T_BASE, size: 100 },
+      };
+      const pending: PendingOperation[] = [
+        { type: 'rename', path: '2027', oldPath: '2026', isDir: true, at: T_NEWER },
+      ];
+
+      const diff = computeDiff(local, remote, [], index, pending);
+      expect(diff.folderRenames).toHaveLength(0);
+      expect(diff.renameConflicts).toHaveLength(1);
+      expect(diff.renameConflicts?.[0].oldPath).toBe('2026');
+      expect(diff.renameConflicts?.[0].remoteFiles?.map((f) => f.path)).toEqual(['2026/a.md']);
+      // Local renamed tree still uploads; remote copy is neither deleted nor downloaded
+      expect(diff.uploads.map((u) => u.path)).toEqual(['2027/a.md']);
+      expect(diff.deletesRemote).toHaveLength(0);
+      expect(diff.downloads).toHaveLength(0);
+    });
+
+    it('should rename a file from a vault event', () => {
+      const local: LocalFileItem[] = [{ path: 'notes/new.md', mtime: T_BASE, size: 100 }];
+      const remote: RemoteFileItem[] = [
+        { path: 'notes/old.md', fullRemotePath: '/vault/notes/old.md', isdir: false, mtime: T_BASE, size: 100 },
+      ];
+      const index = {
+        'notes/old.md': { localMtime: T_BASE, remoteMtime: T_BASE, size: 100 },
+      };
+      const pending: PendingOperation[] = [
+        { type: 'rename', path: 'notes/new.md', oldPath: 'notes/old.md', isDir: false, at: T_BASE },
+      ];
+
+      const diff = computeDiff(local, remote, [], index, pending);
+      expect(diff.renames).toHaveLength(1);
+      expect(diff.renames?.[0].oldPath).toBe('notes/old.md');
+      expect(diff.renames?.[0].path).toBe('notes/new.md');
+      expect(diff.uploads).toHaveLength(0);
+      expect(diff.deletesRemote).toHaveLength(0);
+    });
+
+    it('should leave a preserved remote copy untouched after a rename conflict', () => {
+      const local: LocalFileItem[] = [];
+      const remote: RemoteFileItem[] = [
+        { path: 'kept.md', fullRemotePath: '/vault/kept.md', isdir: false, mtime: T_NEWER, size: 100 },
+      ];
+      const index = {
+        'kept.md': {
+          localMtime: T_BASE,
+          remoteMtime: T_BASE,
+          size: 100,
+          preservedRemote: true,
+        },
+      };
+
+      const diff = computeDiff(local, remote, [], index);
+      expect(diff.deletesRemote).toHaveLength(0);
+      expect(diff.downloads).toHaveLength(0);
+    });
+
+    it('should keep deleting a tombstoned path instead of resurrecting the remote file', () => {
+      const local: LocalFileItem[] = [];
+      const remote: RemoteFileItem[] = [
+        { path: 'deleted.md', fullRemotePath: '/vault/deleted.md', isdir: false, mtime: T_BASE, size: 100 },
+      ];
+      const index = {
+        'deleted.md': {
+          localMtime: T_BASE,
+          remoteMtime: T_BASE,
+          size: 100,
+          deleted: true,
+          deletedAt: Date.now(),
+        },
+      };
+
+      const diff = computeDiff(local, remote, [], index);
+      expect(diff.deletesRemote).toHaveLength(1);
+      expect(diff.deletesRemote[0].path).toBe('deleted.md');
+      expect(diff.downloads).toHaveLength(0);
+    });
+
+    it('should treat a re-created local file as a new upload after its tombstone', () => {
+      const local: LocalFileItem[] = [{ path: 'phoenix.md', mtime: T_NEWER, size: 120 }];
+      const index = {
+        'phoenix.md': {
+          localMtime: T_BASE,
+          remoteMtime: T_BASE,
+          size: 100,
+          deleted: true,
+          deletedAt: Date.now(),
+        },
+      };
+
+      const diff = computeDiff(local, [], [], index);
+      expect(diff.uploads).toHaveLength(1);
+      expect(diff.uploads[0].path).toBe('phoenix.md');
+      expect(diff.deletesLocal).toHaveLength(0);
     });
   });
 

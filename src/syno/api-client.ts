@@ -1,4 +1,9 @@
-import { RemoteFileItem } from '../types';
+import {
+  RemoteFileItem,
+  DEFAULT_DEVICE_NAME,
+  CLOUD_SNAPSHOT_FOLDER_NAME,
+  CLOUD_SNAPSHOT_FILE_NAME,
+} from '../types';
 
 export interface HttpRequestOptions {
   url: string;
@@ -19,6 +24,18 @@ export type HttpRequester = (options: HttpRequestOptions) => Promise<HttpRespons
 export type SessionRefreshHandler = () => Promise<string>;
 
 export const SESSION_EXPIRED_CODES = new Set([105, 106, 107, 119]);
+
+const SKIPPED_REMOTE_DIR_NAMES = new Set([
+  '__pycache__',
+  'node_modules',
+  '.git',
+  '.venv',
+]);
+
+/** True when any path segment is a known junk directory that must never be listed. */
+export function containsSkippedRemoteDir(relPath: string): boolean {
+  return relPath.split('/').some((segment) => SKIPPED_REMOTE_DIR_NAMES.has(segment));
+}
 
 export class SynologyApiError extends Error {
   public readonly code?: number;
@@ -76,6 +93,12 @@ export interface RemoteFileMeta {
 
 interface LoginData {
   sid?: string;
+  did?: string;
+}
+
+export interface LoginResult {
+  sid: string;
+  did?: string;
 }
 
 interface FileListData {
@@ -168,11 +191,25 @@ export class SynologyApiClient {
     }
   }
 
-  async login(account: string, passwd: string, otpCode?: string): Promise<string> {
+  async login(
+    account: string,
+    passwd: string,
+    otpCode?: string,
+    deviceId?: string,
+    deviceName?: string
+  ): Promise<LoginResult> {
+    const effectiveDeviceName = deviceName || DEFAULT_DEVICE_NAME;
     const buildAuthBody = (version: number) => {
       let params = `api=SYNO.API.Auth&version=${version}&method=login&account=${encodeURIComponent(account)}&passwd=${encodeURIComponent(passwd)}&session=FileStation&format=sid`;
-      if (otpCode) {
-        params += `&otp_code=${encodeURIComponent(otpCode)}`;
+      if (deviceId) {
+        // Trusted device: reuse the saved device token instead of OTP
+        params += `&device_id=${encodeURIComponent(deviceId)}&device_name=${encodeURIComponent(effectiveDeviceName)}`;
+      } else {
+        if (otpCode) {
+          params += `&otp_code=${encodeURIComponent(otpCode)}`;
+        }
+        // Request a device token so subsequent logins skip OTP
+        params += `&enable_device_token=yes&device_name=${encodeURIComponent(effectiveDeviceName)}`;
       }
       return params;
     };
@@ -215,14 +252,20 @@ export class SynologyApiClient {
 
     if (!json.success || !json.data?.sid) {
       const code = json.error?.code;
+      const authHint =
+        code === 403
+          ? ' — two-factor authentication code required, enter the current TOTP code in settings'
+          : code === 404
+            ? ' — two-factor authentication code invalid or expired, re-enter it in settings'
+            : '';
       throw new SynologyApiError(
-        `Authentication failed (Error code: ${code ?? 'unknown'})`,
+        `Authentication failed (Error code: ${code ?? 'unknown'})${authHint}`,
         typeof code === 'number' ? code : undefined
       );
     }
 
     this.sid = json.data.sid;
-    return this.sid;
+    return { sid: this.sid, did: json.data.did };
   }
 
   async logout(): Promise<void> {
@@ -306,6 +349,11 @@ export class SynologyApiClient {
       }
       relPath = relPath.replace(/^\/+/, '');
       const isdir = Boolean(f.isdir);
+
+      // Skip junk directories entirely: never list their children via the API
+      if (containsSkippedRemoteDir(relPath)) {
+        continue;
+      }
 
       // Skip ignored files and directories before recursing into them (.git / #recycle / @eaDir / configDir)
       if (shouldIgnore && shouldIgnore(relPath, isdir)) {
@@ -488,6 +536,22 @@ export class SynologyApiClient {
     });
   }
 
+  /**
+   * Reads the remote tree snapshot. Returns null when it is missing or unreachable so
+   * callers can transparently fall back to a full recursive listing.
+   */
+  async downloadCloudSnapshot(remoteVaultRoot: string): Promise<string | null> {
+    const root = remoteVaultRoot.replace(/\/+$/, '');
+    try {
+      const buffer = await this.downloadFile(
+        `${root}/${CLOUD_SNAPSHOT_FOLDER_NAME}/${CLOUD_SNAPSHOT_FILE_NAME}`
+      );
+      return new TextDecoder().decode(buffer);
+    } catch {
+      return null;
+    }
+  }
+
   async deleteFile(fullRemotePath: string): Promise<void> {
     await this.withSessionRetry(async () => {
       const url = `${this.baseUrl}/webapi/entry.cgi?api=SYNO.FileStation.Delete&version=2&method=delete&path=${encodeURIComponent(fullRemotePath)}&_sid=${encodeURIComponent(this.sid)}`;
@@ -570,6 +634,43 @@ export class SynologyApiClient {
         `Failed to create folder ${cleanParent}/${cleanName} (Error code: ${effectiveCode ?? 'unknown'})`,
         typeof effectiveCode === 'number' ? effectiveCode : undefined
       );
+    });
+  }
+
+  /**
+   * Renames a single remote file/folder in place via SYNO.FileStation.Rename.
+   */
+  async renameFile(fullRemotePath: string, newName: string): Promise<void> {
+    await this.withSessionRetry(async () => {
+      const sendRename = async (useJsonArrays: boolean) => {
+        const pathParam = useJsonArrays ? JSON.stringify([fullRemotePath]) : fullRemotePath;
+        const nameParam = useJsonArrays ? JSON.stringify([newName]) : newName;
+        const body =
+          `api=SYNO.FileStation.Rename&version=2&method=rename` +
+          `&path=${encodeURIComponent(pathParam)}` +
+          `&name=${encodeURIComponent(nameParam)}` +
+          `&_sid=${encodeURIComponent(this.sid)}`;
+        const res = await this.http({
+          url: `${this.baseUrl}/webapi/entry.cgi`,
+          method: 'POST',
+          headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+          body,
+        });
+        return asSynoResponse(res.json);
+      };
+
+      let json = await sendRename(true);
+      if (json && !json.success && json.error?.code === 101) {
+        json = await sendRename(false);
+      }
+
+      if (!json || !json.success) {
+        const code = json?.error?.code;
+        throw new SynologyApiError(
+          `Failed to rename ${fullRemotePath} to ${newName} (Error code: ${code ?? 'unknown'})`,
+          typeof code === 'number' ? code : undefined
+        );
+      }
     });
   }
 

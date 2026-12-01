@@ -1,6 +1,6 @@
 {
   "name": "synology-quicksync",
-  "version": "1.3.9",
+  "version": "1.4.0",
   "description": "Seamlessly sync your vault and notes with Synology NAS via QuickConnect and File Station API",
   "main": "main.js",
   "scripts": {
@@ -18,8 +18,8 @@
     "quickconnect",
     "quicksync"
   ],
-  "author": "fang",
-  "authorUrl": "https://github.com/fangjing2021",
+  "author": "nidoto",
+  "authorUrl": "",
   "license": "MIT",
   "devDependencies": {
     "@types/node": "^20.11.0",

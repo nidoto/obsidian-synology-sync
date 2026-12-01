@@ -457,7 +457,7 @@ describe('SyncManager', () => {
     );
   });
 
-  it('should process deletesRemote (including idempotent 408) by removing from index', async () => {
+  it('should process deletesRemote (including idempotent 408) by keeping a tombstone', async () => {
     const mockVault: VaultAdapter = {
       readBinary: vi.fn(),
       writeBinaryAtomic: vi.fn(),
@@ -495,7 +495,187 @@ describe('SyncManager', () => {
     const report = await manager.executeSync(diff);
     expect(report.deletedRemoteCount).toBe(1);
     expect(mockApiClient.deleteFile).toHaveBeenCalledWith('/homes/user/Vault/old.md');
+    expect(report.updatedIndex?.['old.md']).toMatchObject({ deleted: true });
+    expect(typeof report.updatedIndex?.['old.md']?.deletedAt).toBe('number');
+  });
+
+  it('should execute remote renames via FileStation.Rename and move the index entry', async () => {
+    const mockVault: VaultAdapter = {
+      readBinary: vi.fn(),
+      writeBinaryAtomic: vi.fn(),
+      deleteFile: vi.fn(),
+    };
+    const mockApiClient = {
+      ensureRemoteFolder: vi.fn().mockResolvedValue('/homes/user/Vault'),
+      moveFiles: vi.fn().mockResolvedValue(undefined),
+      renameFile: vi.fn().mockResolvedValue(undefined),
+      getRemoteFileInfo: vi.fn().mockResolvedValue({ mtime: T_OLD, size: 50 }),
+    } as unknown as SynologyApiClient;
+
+    const initialIndex = {
+      'old.md': { localMtime: T_OLD, remoteMtime: T_OLD, size: 50 },
+    };
+    const manager = new SyncManager(mockApiClient, mockVault, '/homes/user/Vault', initialIndex);
+    const diff: DiffResult = {
+      uploads: [],
+      downloads: [],
+      conflicts: [],
+      deletesRemote: [],
+      deletesLocal: [],
+      skips: [],
+      renames: [
+        {
+          path: 'new.md',
+          oldPath: 'old.md',
+          action: 'rename_remote',
+          local: { path: 'new.md', mtime: T_OLD, size: 50 },
+          remote: {
+            path: 'old.md',
+            fullRemotePath: '/homes/user/Vault/old.md',
+            isdir: false,
+            mtime: T_OLD,
+            size: 50,
+          },
+        },
+      ],
+    };
+
+    const report = await manager.executeSync(diff);
+    expect(report.renamedCount).toBe(1);
+    expect(report.errors).toHaveLength(0);
+    expect(mockApiClient.renameFile).toHaveBeenCalledWith('/homes/user/Vault/old.md', 'new.md');
+    expect(mockApiClient.moveFiles).not.toHaveBeenCalled();
     expect(report.updatedIndex?.['old.md']).toBeUndefined();
+    expect(report.updatedIndex?.['new.md']).toEqual({
+      localMtime: T_OLD,
+      remoteMtime: T_OLD,
+      size: 50,
+      md5: undefined,
+    });
+  });
+
+  it('should move an entire renamed folder with a single server-side call and re-key the index', async () => {
+    const mockVault: VaultAdapter = {
+      readBinary: vi.fn(),
+      writeBinaryAtomic: vi.fn(),
+      deleteFile: vi.fn(),
+    };
+    const mockApiClient = {
+      ensureRemoteFolder: vi.fn().mockResolvedValue('/homes/user/Vault'),
+      moveFiles: vi.fn().mockResolvedValue(undefined),
+      renameFile: vi.fn().mockResolvedValue(undefined),
+      getRemoteFileInfo: vi.fn(),
+    } as unknown as SynologyApiClient;
+
+    const initialIndex = {
+      '2026/a.md': { localMtime: T_OLD, remoteMtime: T_OLD, size: 50 },
+      '2026/sub/b.md': { localMtime: T_OLD, remoteMtime: T_OLD, size: 60 },
+    };
+    const manager = new SyncManager(mockApiClient, mockVault, '/homes/user/Vault', initialIndex);
+    const diff: DiffResult = {
+      uploads: [],
+      downloads: [],
+      conflicts: [],
+      deletesRemote: [],
+      deletesLocal: [],
+      skips: [],
+      folderRenames: [
+        {
+          path: '2027',
+          oldPath: '2026',
+          action: 'rename_remote',
+        },
+      ],
+    };
+
+    const report = await manager.executeSync(diff);
+    expect(report.errors).toHaveLength(0);
+    expect(report.renamedCount).toBe(1);
+    expect(mockApiClient.moveFiles).not.toHaveBeenCalled();
+    expect(mockApiClient.renameFile).toHaveBeenCalledTimes(1);
+    expect(mockApiClient.renameFile).toHaveBeenCalledWith('/homes/user/Vault/2026', '2027');
+    expect(report.updatedIndex?.['2026/a.md']).toBeUndefined();
+    expect(report.updatedIndex?.['2027/a.md']).toEqual({
+      localMtime: T_OLD,
+      remoteMtime: T_OLD,
+      size: 50,
+    });
+    expect(report.updatedIndex?.['2027/sub/b.md']).toEqual({
+      localMtime: T_OLD,
+      remoteMtime: T_OLD,
+      size: 60,
+    });
+  });
+
+  it('should preserve both versions when a rename conflicts with remote changes', async () => {
+    const mockVault: VaultAdapter = {
+      readBinary: vi.fn(),
+      writeBinaryAtomic: vi.fn().mockResolvedValue(T_NOW),
+      deleteFile: vi.fn(),
+    };
+    const mockApiClient = {
+      downloadFile: vi.fn().mockResolvedValue(new ArrayBuffer(50)),
+      uploadFile: vi.fn().mockResolvedValue(undefined),
+      getRemoteFileInfo: vi.fn().mockResolvedValue({ mtime: T_NOW, size: 50 }),
+      ensureRemoteFolder: vi.fn(),
+      moveFiles: vi.fn(),
+      renameFile: vi.fn(),
+    } as unknown as SynologyApiClient;
+
+    const initialIndex = {
+      '2026/a.md': { localMtime: T_OLD, remoteMtime: T_OLD, size: 50 },
+    };
+    const manager = new SyncManager(mockApiClient, mockVault, '/homes/user/Vault', initialIndex);
+    const diff: DiffResult = {
+      uploads: [],
+      downloads: [],
+      conflicts: [],
+      deletesRemote: [],
+      deletesLocal: [],
+      skips: [],
+      renameConflicts: [
+        {
+          path: '2027',
+          oldPath: '2026',
+          action: 'conflict',
+          remoteFiles: [
+            {
+              path: '2026/a.md',
+              fullRemotePath: '/homes/user/Vault/2026/a.md',
+              isdir: false,
+              mtime: T_NOW,
+              size: 50,
+            },
+          ],
+        },
+      ],
+    };
+
+    const report = await manager.executeSync(diff);
+    expect(report.errors).toHaveLength(0);
+    expect(report.conflictCount).toBe(1);
+    expect(mockApiClient.renameFile).not.toHaveBeenCalled();
+    expect(mockApiClient.moveFiles).not.toHaveBeenCalled();
+    expect(mockVault.writeBinaryAtomic).toHaveBeenCalledWith(
+      expect.stringMatching(/^2026 \(conflict-syno-.+\)\/a\.md$/),
+      expect.any(ArrayBuffer),
+      T_NOW
+    );
+    expect(mockApiClient.uploadFile).toHaveBeenCalledWith(
+      expect.stringMatching(/\/homes\/user\/Vault\/2026 \(conflict-syno-.+\)$/),
+      'a.md',
+      expect.any(ArrayBuffer),
+      T_NOW
+    );
+    expect(report.updatedIndex?.['2026/a.md']).toMatchObject({
+      preservedRemote: true,
+      remoteMtime: T_NOW,
+    });
+    expect(
+      Object.keys(report.updatedIndex || {}).some((path) =>
+        /^2026 \(conflict-syno-.+\)\/a\.md$/.test(path)
+      )
+    ).toBe(true);
   });
 
   it('should process deletesLocal by calling vault.deleteFile and removing from index', async () => {

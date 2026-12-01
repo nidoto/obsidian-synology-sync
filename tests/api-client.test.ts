@@ -19,7 +19,7 @@ describe('SynologyApiClient', () => {
     });
 
     const client = new SynologyApiClient('https://my-nas.quickconnect.to', mockHttp);
-    const sid = await client.login('admin', 'password');
+    const { sid } = await client.login('admin', 'password');
 
     expect(sid).toBe('test_sid_12345');
     expect(client.getSid()).toBe('test_sid_12345');
@@ -40,13 +40,48 @@ describe('SynologyApiClient', () => {
     });
 
     const client = new SynologyApiClient('https://my-nas.quickconnect.to', mockHttp);
-    const sid = await client.login('admin', 'password', '123456');
+    const { sid } = await client.login('admin', 'password', '123456');
 
     expect(sid).toBe('otp_sid_999');
     expect(mockHttp).toHaveBeenCalledWith(expect.objectContaining({
       method: 'POST',
       body: expect.stringContaining('otp_code=123456'),
     }));
+  });
+
+  it('should request a device token on first login (no deviceId)', async () => {
+    const mockHttp: HttpRequester = vi.fn().mockResolvedValue({
+      status: 200,
+      json: {
+        success: true,
+        data: { sid: 'sid_first', did: 'did_abc123' },
+      },
+    });
+
+    const client = new SynologyApiClient('https://my-nas.quickconnect.to', mockHttp);
+    const result = await client.login('admin', 'password', '123456');
+
+    expect(result).toEqual({ sid: 'sid_first', did: 'did_abc123' });
+    const body = String((mockHttp as ReturnType<typeof vi.fn>).mock.calls[0][0].body);
+    expect(body).toContain('enable_device_token=yes');
+    expect(body).toContain('device_name=Obsidian_Sync');
+    expect(body).toContain('otp_code=123456');
+  });
+
+  it('should reuse the device token and omit otp_code when deviceId is provided', async () => {
+    const mockHttp: HttpRequester = vi.fn().mockResolvedValue({
+      status: 200,
+      json: { success: true, data: { sid: 'sid_trusted', did: 'did_new' } },
+    });
+
+    const client = new SynologyApiClient('https://my-nas.quickconnect.to', mockHttp);
+    const result = await client.login('admin', 'password', '123456', 'did_abc123', 'Obsidian_Sync');
+
+    expect(result).toEqual({ sid: 'sid_trusted', did: 'did_new' });
+    const body = String((mockHttp as ReturnType<typeof vi.fn>).mock.calls[0][0].body);
+    expect(body).toContain('device_id=did_abc123');
+    expect(body).toContain('device_name=Obsidian_Sync');
+    expect(body).not.toContain('otp_code');
   });
 
   it('should throw descriptive error on login failure', async () => {

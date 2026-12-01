@@ -1,3 +1,13 @@
 node_modules/
 .DS_Store
+
+# Build output (published as Release assets instead)
 main.js
+
+# Local runtime data — contains NAS password, never commit
+data.json
+syno-sync.log
+*.log
+
+# Obsidian workspace noise
+.obsidian/

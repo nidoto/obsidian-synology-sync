@@ -119,6 +119,55 @@ export class SynologySyncSettingTab extends PluginSettingTab {
       });
 
     new Setting(containerEl)
+      .setName(msg('TOTP verification code', '两步验证码（TOTP）'))
+      .setDesc(
+        msg(
+          'Only for accounts with 2-factor authentication enabled. Enter the current 6-digit authenticator code; it is used once at login and expires after ~30 seconds. Leave empty if this device is already trusted.',
+          '仅开启了两步验证的账号需要填写。请输入当前 6 位动态验证码；该验证码仅登录时使用一次，约 30 秒后失效。若本设备已被记住为受信任设备，此项可留空。'
+        )
+      )
+      .addText((text) => {
+        text.inputEl.maxLength = 6;
+        text.inputEl.inputMode = 'numeric';
+        text
+          .setPlaceholder('123456')
+          .setValue(this.plugin.settings.otpCode)
+          .onChange((value) => {
+            this.plugin.settings.otpCode = value.replace(/\s+/g, '');
+            this.debouncedSaveConnection();
+          });
+      });
+
+    new Setting(containerEl)
+      .setName(msg('Trusted device', '受信任设备'))
+      .setDesc(
+        this.plugin.settings.deviceId
+          ? msg(
+              'This device is trusted: logins reuse the saved device token instead of the TOTP code.',
+              '当前设备已受信任：登录时将复用已保存的设备令牌，无需再输入动态验证码。'
+            )
+          : msg(
+              'Not trusted yet. Log in once with a TOTP code to remember this device.',
+              '尚未受信任：填写一次动态验证码并登录成功后将记住本设备。'
+            )
+      )
+      .addButton((btn) =>
+        btn
+          .setButtonText(msg('Reset trusted device', '重置受信任设备'))
+          .onClick(async () => {
+            this.plugin.settings.deviceId = '';
+            await this.plugin.saveSettings();
+            new Notice(
+              msg(
+                'Trusted device reset. The next login will require a TOTP code.',
+                '已清除受信任设备，下次登录需重新输入两步验证码。'
+              )
+            );
+            this.display();
+          })
+      );
+
+    new Setting(containerEl)
       .setName(msg('Remote vault path', '群晖远端目录路径'))
       .setDesc(
         msg(
@@ -192,6 +241,23 @@ export class SynologySyncSettingTab extends PluginSettingTab {
       );
 
     new Setting(containerEl)
+      .setName(msg('Show detailed progress', '显示详细进度'))
+      .setDesc(
+        msg(
+          'Show a live progress notice while renaming, uploading, downloading and deleting files.',
+          '同步过程中通过通知实时显示重命名、上传、下载与删除进度。'
+        )
+      )
+      .addToggle((toggle) =>
+        toggle
+          .setValue(this.plugin.settings.showDetailedProgress)
+          .onChange(async (value) => {
+            this.plugin.settings.showDetailedProgress = value;
+            await this.plugin.saveSettings();
+          })
+      );
+
+    new Setting(containerEl)
       .setName(msg('Periodic sync interval', '定时自动同步间隔'))
       .setDesc(
         msg(
@@ -237,6 +303,107 @@ export class SynologySyncSettingTab extends PluginSettingTab {
             this.debouncedSaveSettings();
           });
       });
+
+    const snapshotHintEl = containerEl.createEl('p', {
+      text: msg(
+        'A sync cache is generated inside the _synology-sync folder. Do not delete this folder manually, otherwise the next sync will fall back to a full scan.',
+        '系统会在 _synology-sync 目录下生成同步缓存文件，请勿手动删除该目录，否则下次同步将重新全量扫描。'
+      ),
+    });
+    snapshotHintEl.setCssStyles({
+      marginTop: '-4px',
+      fontSize: 'var(--font-ui-smaller)',
+      color: 'var(--text-muted)',
+    });
+
+    new Setting(containerEl)
+      .setName(msg('Local snapshot', '本地快照管理'))
+      .setHeading();
+
+    new Setting(containerEl)
+      .setName(msg('Generate local snapshot', '生成本地快照'))
+      .setDesc(
+        msg(
+          'Scan this vault (system folders ignored) and write _synology-sync/.syno-tree-snapshot.json locally.',
+          '遍历当前仓库（自动忽略系统目录），在本地生成 _synology-sync/.syno-tree-snapshot.json。'
+        )
+      )
+      .addButton((btn) =>
+        btn
+          .setButtonText(msg('Generate Local Snapshot', '生成本地快照'))
+          .onClick(async () => {
+            btn.setDisabled(true);
+            const originalText = btn.buttonEl.textContent || '';
+            btn.setButtonText(msg('Generating...', '生成中...'));
+            try {
+              await this.plugin.generateLocalSnapshot();
+              new Notice(
+                msg(
+                  'Local snapshot generated. Click Upload Snapshot to Cloud to overwrite the remote copy.',
+                  '本地快照已生成，请点击上传按钮覆盖云端。'
+                )
+              );
+            } catch (e: unknown) {
+              const errMsg = e instanceof Error ? e.message : String(e);
+              new Notice(
+                msg(`Failed to generate snapshot: ${errMsg}`, `生成本地快照失败：${errMsg}`)
+              );
+            } finally {
+              btn.setDisabled(false);
+              if (originalText) btn.setButtonText(originalText);
+            }
+          })
+      );
+
+    new Setting(containerEl)
+      .setName(msg('Upload snapshot to cloud', '上传快照至云端'))
+      .setDesc(
+        msg(
+          'Ensure the remote _synology-sync folder and overwrite .syno-tree-snapshot.json on your NAS.',
+          '确保群晖端 _synology-sync 目录存在，并覆盖上传 .syno-tree-snapshot.json。'
+        )
+      )
+      .addButton((btn) =>
+        btn
+          .setButtonText(msg('Upload Snapshot to Cloud', '上传快照至云端'))
+          .setCta()
+          .onClick(async () => {
+            this.plugin.appendLog('点击: 上传快照至云端');
+            btn.setDisabled(true);
+            const originalText = btn.buttonEl.textContent || '';
+            btn.setButtonText(msg('Uploading...', '上传中...'));
+            try {
+              await this.plugin.uploadSnapshotToCloud();
+              new Notice(msg('Cloud snapshot updated!', '云端快照已更新！'));
+            } catch (e: unknown) {
+              const errMsg = e instanceof Error ? e.message : String(e);
+              this.plugin.appendLog(`上传快照至云端失败: ${errMsg}`);
+              new Notice(
+                msg(`Failed to upload snapshot: ${errMsg}`, `上传快照至云端失败：${errMsg}`)
+              );
+            } finally {
+              btn.setDisabled(false);
+              if (originalText) btn.setButtonText(originalText);
+            }
+          })
+      );
+
+    new Setting(containerEl)
+      .setName(msg('Sync diagnostics log', '同步诊断日志'))
+      .setDesc(
+        msg(
+          'Detailed log of the last sync is saved as syno-sync.log in this plugin folder.',
+          '每次同步的详细过程会写入插件目录下的 syno-sync.log 文件，便于排查问题。'
+        )
+      )
+      .addButton((btn) =>
+        btn
+          .setButtonText(msg('View last sync log', '查看上次同步日志'))
+          .onClick(async () => {
+            const logText = await this.plugin.readSyncLog();
+            new SyncLogModal(this.app, logText).open();
+          })
+      );
 
     new Setting(containerEl)
       .setName(msg('One-click safe recovery', '异常一键安全恢复'))
@@ -363,6 +530,55 @@ export class RecoveryModal extends Modal {
           await this.plugin.runSafeRecovery({ mode });
         });
       });
+  }
+
+  onClose(): void {
+    this.contentEl.empty();
+  }
+}
+
+export class SyncLogModal extends Modal {
+  private logText: string;
+
+  constructor(app: App, logText: string) {
+    super(app);
+    this.logText = logText;
+  }
+
+  onOpen(): void {
+    this.setTitle(msg('Last sync log', '上次同步日志'));
+
+    const preEl = this.contentEl.createEl('pre');
+    preEl.setText(this.logText || msg('(log is empty)', '（日志为空）'));
+    preEl.setCssStyles({
+      whiteSpace: 'pre-wrap',
+      wordBreak: 'break-word',
+      maxHeight: '60vh',
+      overflowY: 'auto',
+      padding: '12px',
+      borderRadius: '6px',
+      background: 'var(--background-secondary)',
+      userSelect: 'text',
+      fontSize: '12px',
+    });
+
+    new Setting(this.contentEl)
+      .addButton((btn) =>
+        btn
+          .setButtonText(msg('Copy', '复制'))
+          .setCta()
+          .onClick(async () => {
+            try {
+              await navigator.clipboard.writeText(this.logText);
+              new Notice(msg('Log copied to clipboard.', '日志已复制到剪贴板。'));
+            } catch {
+              new Notice(msg('Failed to copy log.', '复制日志失败。'));
+            }
+          })
+      )
+      .addButton((btn) =>
+        btn.setButtonText(msg('Close', '关闭')).onClick(() => this.close())
+      );
   }
 
   onClose(): void {
