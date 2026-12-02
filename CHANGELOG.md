@@ -1,8 +1,8 @@
 # Synology QuickSync (synology-quicksync) 项目开发与更新日志
 
 - **项目名称**：Synology QuickSync (`synology-quicksync`)
-- **作者**：`fang`
-- **当前版本**：`1.3.9`
+- **原作者**：`fang`（[fangjing2021/obsidian-synology-sync](https://github.com/fangjing2021/obsidian-synology-sync)）
+- **当前版本**：`1.4.0`（本分支基于原作者 v1.3.9，仅新增 TOTP 与受信任设备令牌）
 - **群晖同步目标路径**：`/homes/username/ObsidianVault`
 
 ---
@@ -24,6 +24,17 @@
 ---
 
 ## 二、版本更新日志 (Changelog)
+
+### [1.4.0] - 2026-12-02
+- **基于原作者 v1.3.9 的精简重建**：同步引擎、恢复流程与全部既有能力与原版本完全一致，一行未改。
+- **新增 TOTP 两步验证支持**（`src/syno/api-client.ts` / `src/types.ts` / `src/main.ts` / `src/settings/settings-tab.ts`）：
+  - 登录请求支持 `otp_code`；DSM 账号开启两步验证时，在插件设置中填写身份验证器的 6 位动态口令即可登录。
+  - 登录失败错误码 403（需要两步验证码）/ 404（验证码错误或过期）会输出明确的引导提示。
+- **新增群晖受信任设备令牌**：
+  - 首次以 TOTP 登录时自动携带 `enable_device_token=yes` + `device_name` 向群晖申请设备令牌，并把返回的 `did` 持久化到本机 `data.json`。
+  - 后续所有登录（含会话过期自动重登）优先使用 `device_id` 走受信任设备通道，无需再填动态口令。
+  - 设置页新增「两步验证动态口令（TOTP）」输入框与「受信任设备」绑定状态展示。
+- **测试**：更新登录用例至 `{ sid, did }` 返回结构，新增“设备令牌复用跳过 OTP”“did 下发”用例，114/114 通过。
 
 ### [1.3.9] - 2026-11-30
 - **Obsidian 官方商店自动化审核规范修复（`obsidianmd/no-static-styles-assignment`）**：

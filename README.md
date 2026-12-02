@@ -1,9 +1,10 @@
 # Synology QuickSync for Obsidian (`synology-quicksync`)
 
-[![Version](https://img.shields.io/badge/version-1.3.9-blue.svg)](package.json)
+[![Version](https://img.shields.io/badge/version-1.4.0-blue.svg)](package.json)
 [![Author](https://img.shields.io/badge/author-fang-orange.svg)](https://github.com/fangjing2021)
+[![Fork](https://img.shields.io/badge/maintained%20by-nidoto-purple.svg)](https://github.com/nidoto/obsidian-synology-sync)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
-[![Tests](https://img.shields.io/badge/tests-112%2F112%20passing-brightgreen.svg)](tests/)
+[![Tests](https://img.shields.io/badge/tests-114%2F114%20passing-brightgreen.svg)](tests/)
 
 A secure, private, zero-deployment 3-way synchronization plugin connecting your Obsidian vault directly to your Synology NAS. Powered by DSM's native File Station Web API and Synology QuickConnect smart relay routing.
 
@@ -14,6 +15,13 @@ A secure, private, zero-deployment 3-way synchronization plugin connecting your 
 ## 🌟 Overview
 
 **Synology QuickSync** enables seamless, encrypted note synchronization between your local Obsidian vault and your Synology NAS without requiring any server-side dependencies or third-party background services.
+
+> **v1.4.0 (this fork)** is built directly on top of the original author's v1.3.9 with **only one addition: two-factor authentication (TOTP) and Synology trusted-device tokens** — the original sync engine is untouched.
+
+### What's New in v1.4.0
+
+- **TOTP (two-factor authentication) support**: if your DSM account has 2FA enabled, enter the current 6-digit code from your authenticator app in settings; login errors 403/404 now give clear hints instead of a raw error code.
+- **Trusted device token**: on the first successful TOTP login the plugin automatically registers this device with DSM (`enable_device_token`) and stores the issued `did` locally. Subsequent logins (including automatic session re-authentication) reuse the device token and **no longer require an OTP code**.
 
 ### Key Highlights
 
@@ -47,7 +55,7 @@ A secure, private, zero-deployment 3-way synchronization plugin connecting your 
 3. Click **Install**, then **Enable**.
 
 #### Manual Installation
-1. Download the latest `main.js` and `manifest.json` from the [Releases](https://github.com/fangjing2021/obsidian-synology-sync/releases) page.
+1. Download the latest `main.js` and `manifest.json` from the [Releases](https://github.com/nidoto/obsidian-synology-sync/releases) page.
 2. Place them into your vault's plugin directory: `<Vault>/.obsidian/plugins/synology-quicksync/`.
 3. Reload Obsidian and enable **Synology QuickSync** in Settings.
 
@@ -59,6 +67,8 @@ Open **Settings > Synology QuickSync Settings**:
 - **LAN Address** *(Optional)*: Your local NAS URL (e.g. `http://192.168.1.100:5000`) for fast local transfers.
 - **DSM Account**: DSM user account with read/write permissions to the target folder.
 - **DSM Password**: DSM password (stored securely only on your local device).
+- **Two-factor code (TOTP)**: 6-digit code from your authenticator app. Only needed until this device is bound as a trusted device.
+- **Trusted device**: shown after the first successful TOTP login; afterwards OTP can stay empty.
 - **Remote Vault Path**: Target directory on Synology NAS (e.g. `/homes/username/ObsidianVault` or `/Drive/Notes`).
 - **Auto-sync on Startup**: Automatically synchronizes your vault when Obsidian starts.
 - **Sync Interval**: Periodic background sync timer (e.g. every 5, 15, or 30 minutes).
@@ -69,7 +79,7 @@ Open **Settings > Synology QuickSync Settings**:
 
 ```bash
 # Clone the repository
-git clone https://github.com/fangjing2021/obsidian-synology-sync.git
+git clone https://github.com/nidoto/obsidian-synology-sync.git
 cd obsidian-synology-sync
 
 # Install dependencies
@@ -87,6 +97,13 @@ npm run build
 ## 🇨🇳 中文说明
 
 一套专为 Obsidian 用户量身打造的**私有化、全平台兼容、服务端 0 部署**的群晖 NAS 双向同步插件。通过 DSM 原生 File Station Web API 和 QuickConnect 官方中继穿透技术，实现内网极速直连、外网无公网 IP 自动穿透的无缝同步体验。
+
+> **v1.4.0（本分支）** 完全基于原作者 v1.3.9 构建，**唯一增量是：两步验证（TOTP）与群晖受信任设备令牌**，原有同步引擎一行未改。
+
+### ✨ v1.4.0 新增
+
+- **TOTP 两步验证支持**：DSM 账号开启两步验证后，在插件设置中填写身份验证器的 6 位动态口令即可登录；登录失败 403/404 会给出“需要填写/口令失效”的明确中文提示。
+- **受信任设备令牌**：首次使用有效口令登录成功后，插件自动通过 `enable_device_token` 向群晖登记本机并保存下发的设备令牌（`did`）。之后的一切登录（包括会话过期自动重登）都直接复用设备令牌，**无需再填动态口令**；设置页会显示“本机已绑定受信任设备”。
 
 ### 🌟 核心特性
 
