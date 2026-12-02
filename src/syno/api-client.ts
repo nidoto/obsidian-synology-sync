@@ -19,6 +19,7 @@ export type HttpRequester = (options: HttpRequestOptions) => Promise<HttpRespons
 export type SessionRefreshHandler = () => Promise<string>;
 
 export const SESSION_EXPIRED_CODES = new Set([105, 106, 107, 119]);
+export const DEFAULT_DEVICE_NAME = 'Obsidian_Sync';
 
 export class SynologyApiError extends Error {
   public readonly code?: number;
@@ -76,6 +77,12 @@ export interface RemoteFileMeta {
 
 interface LoginData {
   sid?: string;
+  did?: string;
+}
+
+export interface LoginResult {
+  sid: string;
+  did?: string;
 }
 
 interface FileListData {
@@ -168,11 +175,25 @@ export class SynologyApiClient {
     }
   }
 
-  async login(account: string, passwd: string, otpCode?: string): Promise<string> {
+  async login(
+    account: string,
+    passwd: string,
+    otpCode?: string,
+    deviceId?: string,
+    deviceName?: string
+  ): Promise<LoginResult> {
+    const effectiveDeviceName = deviceName || DEFAULT_DEVICE_NAME;
     const buildAuthBody = (version: number) => {
       let params = `api=SYNO.API.Auth&version=${version}&method=login&account=${encodeURIComponent(account)}&passwd=${encodeURIComponent(passwd)}&session=FileStation&format=sid`;
-      if (otpCode) {
-        params += `&otp_code=${encodeURIComponent(otpCode)}`;
+      if (deviceId) {
+        // Trusted device: reuse the saved device token instead of OTP
+        params += `&device_id=${encodeURIComponent(deviceId)}&device_name=${encodeURIComponent(effectiveDeviceName)}`;
+      } else {
+        if (otpCode) {
+          params += `&otp_code=${encodeURIComponent(otpCode)}`;
+        }
+        // Request a device token so subsequent logins skip OTP
+        params += `&enable_device_token=yes&device_name=${encodeURIComponent(effectiveDeviceName)}`;
       }
       return params;
     };
@@ -215,14 +236,20 @@ export class SynologyApiClient {
 
     if (!json.success || !json.data?.sid) {
       const code = json.error?.code;
+      const authHint =
+        code === 403
+          ? ' — two-factor authentication code required, enter the current TOTP code in settings'
+          : code === 404
+            ? ' — two-factor authentication code invalid or expired, re-enter it in settings'
+            : '';
       throw new SynologyApiError(
-        `Authentication failed (Error code: ${code ?? 'unknown'})`,
+        `Authentication failed (Error code: ${code ?? 'unknown'})${authHint}`,
         typeof code === 'number' ? code : undefined
       );
     }
 
     this.sid = json.data.sid;
-    return this.sid;
+    return { sid: this.sid, did: json.data.did };
   }
 
   async logout(): Promise<void> {

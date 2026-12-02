@@ -19,9 +19,9 @@ describe('SynologyApiClient', () => {
     });
 
     const client = new SynologyApiClient('https://my-nas.quickconnect.to', mockHttp);
-    const sid = await client.login('admin', 'password');
+    const result = await client.login('admin', 'password');
 
-    expect(sid).toBe('test_sid_12345');
+    expect(result.sid).toBe('test_sid_12345');
     expect(client.getSid()).toBe('test_sid_12345');
     expect(mockHttp).toHaveBeenCalledWith(expect.objectContaining({
       url: expect.stringContaining('/webapi/auth.cgi'),
@@ -40,13 +40,52 @@ describe('SynologyApiClient', () => {
     });
 
     const client = new SynologyApiClient('https://my-nas.quickconnect.to', mockHttp);
-    const sid = await client.login('admin', 'password', '123456');
+    const result = await client.login('admin', 'password', '123456');
 
-    expect(sid).toBe('otp_sid_999');
+    expect(result.sid).toBe('otp_sid_999');
     expect(mockHttp).toHaveBeenCalledWith(expect.objectContaining({
       method: 'POST',
       body: expect.stringContaining('otp_code=123456'),
     }));
+    // Without a device token yet, login must request one
+    expect(mockHttp).toHaveBeenCalledWith(expect.objectContaining({
+      method: 'POST',
+      body: expect.stringContaining('enable_device_token=yes'),
+    }));
+  });
+
+  it('should reuse a trusted device token and skip OTP', async () => {
+    const mockHttp: HttpRequester = vi.fn().mockResolvedValue({
+      status: 200,
+      json: {
+        success: true,
+        data: { sid: 'trusted_sid_1' },
+      },
+    });
+
+    const client = new SynologyApiClient('https://my-nas.quickconnect.to', mockHttp);
+    const result = await client.login('admin', 'password', '', 'device_token_abc', 'Obsidian_Sync');
+
+    expect(result.sid).toBe('trusted_sid_1');
+    const body = (mockHttp as ReturnType<typeof vi.fn>).mock.calls[0][0].body as string;
+    expect(body).toContain('device_id=device_token_abc');
+    expect(body).not.toContain('otp_code=');
+    expect(body).not.toContain('enable_device_token=');
+  });
+
+  it('should return the device token (did) when the NAS issues one', async () => {
+    const mockHttp: HttpRequester = vi.fn().mockResolvedValue({
+      status: 200,
+      json: {
+        success: true,
+        data: { sid: 'fresh_sid', did: 'did_123' },
+      },
+    });
+
+    const client = new SynologyApiClient('https://my-nas.quickconnect.to', mockHttp);
+    const result = await client.login('admin', 'password', '654321');
+
+    expect(result.did).toBe('did_123');
   });
 
   it('should throw descriptive error on login failure', async () => {

@@ -9,6 +9,7 @@ import {
 import {
   SynoSyncSettings,
   DEFAULT_SETTINGS,
+  DEFAULT_DEVICE_NAME,
   LocalFileItem,
   SyncIndex,
   RemoteFileItem,
@@ -484,13 +485,43 @@ export default class SynologySyncPlugin extends Plugin {
       this.settings.lanAddress
     );
     const client = new SynologyApiClient(baseUrl, http);
-    client.setOnSessionExpired(() =>
-      client.login(this.settings.account, this.settings.password)
+    client.setOnSessionExpired(async () => {
+      const result = await client.login(
+        this.settings.account,
+        this.settings.password,
+        this.settings.otpCode,
+        this.settings.deviceId,
+        this.settings.deviceName
+      );
+      await this.persistDeviceTrust(result.did);
+      return result.sid;
+    });
+    const result = await client.login(
+      this.settings.account,
+      this.settings.password,
+      this.settings.otpCode,
+      this.settings.deviceId,
+      this.settings.deviceName
     );
-    await client.login(this.settings.account, this.settings.password);
+    await this.persistDeviceTrust(result.did);
 
     this.activeClient = client;
     return client;
+  }
+
+  private async persistDeviceTrust(did?: string): Promise<void> {
+    let changed = false;
+    if (did && did !== this.settings.deviceId) {
+      this.settings.deviceId = did;
+      changed = true;
+    }
+    if (!this.settings.deviceName) {
+      this.settings.deviceName = DEFAULT_DEVICE_NAME;
+      changed = true;
+    }
+    if (changed) {
+      await this.saveSettings();
+    }
   }
 
   async testConnection(): Promise<void> {
@@ -519,7 +550,14 @@ export default class SynologySyncPlugin extends Plugin {
       this.settings.lanAddress
     );
     const client = new SynologyApiClient(baseUrl, http);
-    await client.login(this.settings.account, this.settings.password);
+    const result = await client.login(
+      this.settings.account,
+      this.settings.password,
+      this.settings.otpCode,
+      this.settings.deviceId,
+      this.settings.deviceName
+    );
+    await this.persistDeviceTrust(result.did);
     try {
       // Login successful
     } finally {

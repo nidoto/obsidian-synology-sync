@@ -119,6 +119,38 @@ export class SynologySyncSettingTab extends PluginSettingTab {
       });
 
     new Setting(containerEl)
+      .setName(msg('Two-factor code (TOTP)', '两步验证动态口令（TOTP）'))
+      .setDesc(
+        msg(
+          '6-digit code from your authenticator app. Required only when this device has no trusted device token yet.',
+          '来自身份验证器 App 的 6 位动态口令。仅在本机尚未绑定受信任设备令牌时需要填写；绑定成功一次后此项可留空。'
+        )
+      )
+      .addText((text) =>
+        text
+          .setPlaceholder('123456')
+          .setValue(this.plugin.settings.otpCode)
+          .onChange((value) => {
+            this.plugin.settings.otpCode = value.trim();
+            this.debouncedSaveConnection();
+          })
+      );
+
+    new Setting(containerEl)
+      .setName(msg('Trusted device', '受信任设备'))
+      .setDesc(
+        this.plugin.settings.deviceId
+          ? msg(
+              `Device "${this.plugin.settings.deviceName || 'Obsidian_Sync'}" is bound; OTP is no longer required on this device.`,
+              `本机已绑定受信任设备（${this.plugin.settings.deviceName || 'Obsidian_Sync'}），之后登录无需再填动态口令。`
+            )
+          : msg(
+              'Not bound yet. Connect once with a valid TOTP code to bind this device.',
+              '尚未绑定。请填写一次有效的动态口令并完成连接，即可将本机登记为受信任设备。'
+            )
+      );
+
+    new Setting(containerEl)
       .setName(msg('Remote vault path', '群晖远端目录路径'))
       .setDesc(
         msg(

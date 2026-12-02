@@ -3,17 +3,23 @@ export interface SynoSyncSettings {
   lanAddress: string;
   account: string;
   password: string;
+  otpCode: string;
+  deviceId?: string;
+  deviceName?: string;
   remotePath: string;
   autoSyncOnStartup: boolean;
   syncIntervalMinutes: number; // 0 = disabled, 5, 15, 30
   ignorePatterns: string[];
 }
 
+export const DEFAULT_DEVICE_NAME = 'Obsidian_Sync';
+
 export const DEFAULT_SETTINGS: SynoSyncSettings = {
   quickConnectId: '',
   lanAddress: '',
   account: '',
   password: '',
+  otpCode: '',
   remotePath: '/homes',
   autoSyncOnStartup: true,
   syncIntervalMinutes: 0,
